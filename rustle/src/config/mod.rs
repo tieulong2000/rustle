@@ -22,6 +22,7 @@ pub struct Config {
     pub http: HttpConfig,
     pub tls: TlsConfig,
     pub filter: FilterConfig,
+    pub egress: EgressConfig,
     pub socks5: Socks5Config,
     pub log: LogConfig,
 }
@@ -72,6 +73,21 @@ impl Default for FilterConfig {
 pub struct Socks5Config {
     /// `"IP:port"` (literal IP, e.g. `"127.0.0.1:1080"`). Empty = disabled.
     pub listen: String,
+}
+
+/// Outbound source binding: pin every upstream socket (HTTP, CONNECT,
+/// SOCKS5 TCP and the UDP relay) to a source IP and/or an interface.
+/// Defaults leave the kernel's own egress choice.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct EgressConfig {
+    /// Source IP every upstream socket binds to. A literal IP (no port);
+    /// empty = the kernel's default source.
+    pub bind_addr: String,
+    /// Interface every upstream socket is bound to (Linux, `SO_BINDTODEVICE`).
+    /// Wins over `bind_addr` when both are set: it fixes routing, which a
+    /// bare source IP does not. Empty = no interface binding.
+    pub bind_interface: String,
 }
 
 /// HTTPS proxy listener (TLS between client and proxy), next to the plain
@@ -129,6 +145,9 @@ impl Default for DnsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
+    /// Plain HTTP + CONNECT listener(s): one or more literal `IP:port`
+    /// addresses separated by commas (whitespace tolerated). A `:0` port
+    /// is resolved per address.
     pub listen: String,
     /// Shards: one thread + `current_thread` runtime + SO_REUSEPORT
     /// listener + upstream pool each. 0 = one per available CPU.
@@ -152,6 +171,26 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// The `listen` addresses: a single literal address, or a comma-
+    /// separated list of them (whitespace between addresses tolerated).
+    /// Every element must be a literal `IP:port` (a `:0` port is resolved
+    /// at bind time, per address); host names are not accepted. An empty
+    /// list is a config error.
+    pub fn listen_addrs(&self) -> anyhow::Result<Vec<std::net::SocketAddr>> {
+        self.listen
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<std::net::SocketAddr>().map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid listen address {s:?}: expected \"IP:port\", e.g. \"127.0.0.1:1080\" (literal IP, no host name; comma-separated for several listeners): {e}"
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Where the control socket lives (None = disabled).
     pub fn control_socket_path(&self) -> Option<std::path::PathBuf> {
         use std::path::PathBuf;

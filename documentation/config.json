@@ -11,7 +11,7 @@
           "path": "server.listen",
           "type": "string",
           "default": "0.0.0.0:8080",
-          "description": "Plain port (HTTP + CONNECT), literal IP address.",
+          "description": "Plain port (HTTP + CONNECT), literal IP address. A comma-separated list of addresses opens one listener per address (each `:0` resolves its own port), e.g. `\"171.244.52.4:3150,127.0.0.1:8080\"`.",
           "reload": "restart"
         },
         {
@@ -302,6 +302,28 @@
           "type": "integer list",
           "default": [],
           "description": "Allowed destination ports, e.g. `[80, 443]`; empty = all.",
+          "reload": "live"
+        }
+      ]
+    },
+    {
+      "name": "egress",
+      "description": "Outbound source binding: pin every upstream socket (HTTP, CONNECT, SOCKS5 TCP and the SOCKS5 UDP relay) to a source IP and/or an interface, instead of the kernel's default egress.",
+      "keys": [
+        {
+          "key": "bind_addr",
+          "path": "egress.bind_addr",
+          "type": "string",
+          "default": "",
+          "description": "Literal source IP every upstream socket binds to (port 0: the kernel picks the port); empty = the kernel's default source.",
+          "reload": "live"
+        },
+        {
+          "key": "bind_interface",
+          "path": "egress.bind_interface",
+          "type": "string",
+          "default": "",
+          "description": "Interface every upstream socket is bound to (Linux, SO_BINDTODEVICE); wins over bind_addr when both are set (it fixes routing too); empty = no interface binding.",
           "reload": "live"
         }
       ]

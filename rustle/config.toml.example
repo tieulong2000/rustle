@@ -109,6 +109,19 @@ deny = []
 # allowed_ports = [80, 443]
 allowed_ports = []
 
+[egress]
+# Outbound source binding: pin every upstream socket (HTTP, CONNECT,
+# SOCKS5 TCP and the SOCKS5 UDP relay) to a source IP and/or an
+# interface, instead of the kernel's default egress. Leave both empty for
+# the default (each socket takes its own routing). An interface wins over
+# a source IP when both are set: it fixes routing, which a bare source IP
+# does not. Validated at `rustle check` and startup; applied from the
+# `[egress]` snapshot a connection was accepted under.
+#   bind_addr = "10.20.30.40"        # route through the source IP
+#   bind_interface = "ens33"         # route through an interface (Linux)
+bind_addr = ""
+bind_interface = ""
+
 [socks5]
 # SOCKS5 listener (TCP CONNECT and UDP ASSOCIATE: QUIC/HTTP3, DNS through
 # SOCKS), next to the HTTP one. Format "IP:port" (literal IP, no host

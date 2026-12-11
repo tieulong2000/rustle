@@ -20,11 +20,24 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     let cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
     DestPolicy::from_config(&cfg).context("[filter]")?;
     ClientPolicy::from_config(&cfg).context("[auth] allow_clients")?;
+    let egress =
+        crate::egress::Egress::from_config(&cfg.egress.bind_addr, &cfg.egress.bind_interface)
+            .context("[egress]")?;
     if !cfg.tls.listen.is_empty() {
         crate::tls::acceptor(&cfg.tls, false).context("[tls] certificate / key")?;
     }
     println!("ok: {}", path.display());
     println!("  listen   {}", cfg.server.listen);
+    if !egress.is_default() {
+        let mut v = Vec::new();
+        if let Some(a) = egress.addr {
+            v.push(a.to_string());
+        }
+        if let Some(i) = &egress.iface {
+            v.push(format!("iface:{i}"));
+        }
+        println!("  egress   {}", v.join(" "));
+    }
     if !cfg.tls.listen.is_empty() {
         println!("  tls      {}", cfg.tls.listen);
     }

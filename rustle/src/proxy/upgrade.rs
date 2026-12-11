@@ -62,6 +62,7 @@ pub(super) async fn websocket<C: ClientStream>(
         &svc.dns,
         &key,
         &svc.dest,
+        &svc.egress,
     )
     .await
     {

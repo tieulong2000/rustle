@@ -200,6 +200,7 @@ async fn dial(
         &ctx.dns,
         key,
         &ctx.dest,
+        &ctx.egress,
     )
     .await
     {

@@ -17,6 +17,7 @@ pub(super) struct Live {
     pub(super) cfg: Arc<Config>,
     pub(super) auth: Arc<Authenticator>,
     pub(super) dns: Arc<DnsCache>,
+    pub(super) egress: Arc<crate::egress::Egress>,
     pub(super) dest: Arc<DestPolicy>,
     pub(super) clients: Arc<ClientPolicy>,
     pub(super) limiter: Arc<AuthLimiter>,
@@ -52,11 +53,25 @@ impl Live {
         } else {
             Some(crate::tls::acceptor(&cfg.tls, ktls)?)
         };
+        // Validated on every build (a bad bind_addr / interface keeps the
+        // running snapshot); the parsed binding is kept across reloads
+        // when it did not change.
+        let egress = match keep(|a, b| {
+            a.egress.bind_addr == b.egress.bind_addr
+                && a.egress.bind_interface == b.egress.bind_interface
+        }) {
+            Some(p) => p.egress.clone(),
+            None => Arc::new(crate::egress::Egress::from_config(
+                &cfg.egress.bind_addr,
+                &cfg.egress.bind_interface,
+            )?),
+        };
         Ok(Live {
             auth: Arc::new(Authenticator::new(&cfg.auth.api_keys)),
             dest: Arc::new(DestPolicy::from_config(&cfg)?),
             clients: Arc::new(ClientPolicy::from_config(&cfg)?),
             dns,
+            egress,
             limiter,
             tls,
             cfg,

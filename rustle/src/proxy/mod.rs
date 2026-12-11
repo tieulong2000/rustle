@@ -40,6 +40,7 @@ pub struct Services {
     pub auth: Arc<Authenticator>,
     pub dns: Arc<DnsCache>,
     pub dest: Arc<DestPolicy>,
+    pub egress: Arc<crate::egress::Egress>,
     pub limiter: Arc<AuthLimiter>,
     pub log: Arc<AccessLog>,
     /// Live connections, all shards (decremented by the server's slot).
@@ -277,6 +278,7 @@ async fn serve<C: ClientStream>(client: &mut C, peer: IpAddr, svc: &Services) ->
                     &svc.dns,
                     &origin_key,
                     &svc.dest,
+                    &svc.egress,
                 )
                 .await
                 {

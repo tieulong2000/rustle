@@ -4,6 +4,7 @@ mod cli;
 mod cmd;
 mod config;
 mod dns;
+mod egress;
 mod http;
 #[cfg(target_os = "linux")]
 mod ktls_offload;

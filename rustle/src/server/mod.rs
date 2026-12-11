@@ -39,7 +39,7 @@ use cpu::{allowed_cpus, pin_to_cpu};
 pub use live::Reloaded;
 use live::{Live, reload_from_file};
 pub(crate) use socket::widen_buffers;
-use socket::{bind, bind_control, bind_group, set_socket_buffers};
+use socket::{bind, bind_addrs, bind_control, bind_group, set_socket_buffers};
 
 /// Blocking-pool budget (getaddrinfo) split across shards.
 const BLOCKING_THREADS_TOTAL: usize = 512;
@@ -69,7 +69,7 @@ struct Shared {
 
 /// A running server: one thread per shard.
 pub struct Server {
-    addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     tls_addr: Option<SocketAddr>,
     socks_addr: Option<SocketAddr>,
     shared: Arc<Shared>,
@@ -88,9 +88,10 @@ fn shard_count(workers: usize) -> usize {
         .unwrap_or(1)
 }
 
-/// A shard's listeners.
+/// A shard's listeners: one plain listener per configured `listen`
+/// address, plus the single TLS / SOCKS5 / admin listeners.
 struct ShardListeners {
-    plain: std::net::TcpListener,
+    plain: Vec<std::net::TcpListener>,
     tls: Option<std::net::TcpListener>,
     socks: Option<std::net::TcpListener>,
     admin: Option<std::net::TcpListener>,
@@ -109,7 +110,13 @@ pub fn start(cfg: Arc<Config>) -> anyhow::Result<Server> {
 pub fn start_with(cfg: Arc<Config>, config_path: Option<PathBuf>) -> anyhow::Result<Server> {
     set_socket_buffers(cfg.server.socket_buffer_bytes);
     let n = shard_count(cfg.server.workers);
-    let (addr, plain) = bind_group(&cfg.server.listen, n, "listen")?;
+    // Plain listener(s): every configured `listen` address gets its own
+    // shard-fanout group (a `:0` port resolves per address).
+    let listen_addrs = cfg.server.listen_addrs()?;
+    if listen_addrs.is_empty() {
+        anyhow::bail!("server.listen must name at least one \"IP:port\"");
+    }
+    let (addrs, mut plain_groups) = bind_addrs(&listen_addrs, n, "listen")?;
     // kTLS: wanted and supported by this kernel (probed once).
     let ktls = !cfg.tls.listen.is_empty() && cfg.tls.ktls && ktls_available();
     if !cfg.tls.listen.is_empty() && cfg.tls.ktls && !ktls {
@@ -160,10 +167,13 @@ pub fn start_with(cfg: Arc<Config>, config_path: Option<PathBuf>) -> anyhow::Res
     // the same core). Shards sharing CPUs keep the default hash.
     #[cfg(target_os = "linux")]
     if n > 1 && n <= cpus.len() {
-        for group in [&plain, &tls_listeners, &socks_listeners] {
-            if let Some(first) = group.first()
-                && let Err(e) = steer_by_cpu(first, &cpus[..n])
-            {
+        for first in plain_groups
+            .iter()
+            .map(|g| &g[0])
+            .chain(tls_listeners.iter().take(1))
+            .chain(socks_listeners.iter().take(1))
+        {
+            if let Err(e) = steer_by_cpu(first, &cpus[..n]) {
                 tracing::warn!(error = %e, "SO_ATTACH_REUSEPORT_CBPF failed: hash balancing");
             }
         }
@@ -185,8 +195,12 @@ pub fn start_with(cfg: Arc<Config>, config_path: Option<PathBuf>) -> anyhow::Res
         peak: AtomicUsize::new(0),
         accepted: (0..n).map(|_| PerShard(AtomicU64::new(0))).collect(),
     });
+    // `addr` is the first plain listener (the proxy's primary port; the
+    // e2e harness and status read it); `addrs` lists every plain address.
+    let primary = addrs.first().copied();
     tracing::info!(
-        %addr,
+        ?addrs,
+        addr = ?primary,
         tls = ?tls_addr,
         ktls,
         socks5 = ?socks_addr,
@@ -201,11 +215,21 @@ pub fn start_with(cfg: Arc<Config>, config_path: Option<PathBuf>) -> anyhow::Res
 
     let (shutdown, rx) = watch::channel(false);
     let mut shards = Vec::with_capacity(n);
+    // Popped in shard order below: each address's group holds one listener
+    // per shard (SO_REUSEPORT on Linux, a shared clone elsewhere).
+    for group in plain_groups.iter_mut() {
+        group.reverse();
+    }
     tls_listeners.reverse(); // popped in shard order below
     socks_listeners.reverse();
-    for (id, plain) in plain.into_iter().enumerate() {
+    for id in 0..n {
         let shared = shared.clone();
         let rx = rx.clone();
+        // One plain listener per configured address on this shard.
+        let plain: Vec<std::net::TcpListener> = plain_groups
+            .iter_mut()
+            .map(|g| g.pop().expect("one plain listener per shard"))
+            .collect();
         let listeners = ShardListeners {
             plain,
             tls: tls_listeners.pop(),
@@ -233,7 +257,7 @@ pub fn start_with(cfg: Arc<Config>, config_path: Option<PathBuf>) -> anyhow::Res
         shards.push(handle);
     }
     Ok(Server {
-        addr,
+        addrs,
         tls_addr,
         socks_addr,
         shared,
@@ -244,10 +268,17 @@ pub fn start_with(cfg: Arc<Config>, config_path: Option<PathBuf>) -> anyhow::Res
 }
 
 impl Server {
-    /// Proxy listen address (resolved port when configured with `:0`).
+    /// The first plain listen address (the primary port, resolved from a
+    /// `:0`); `addrs()` lists every one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr
+        self.addrs[0]
+    }
+
+    /// Every plain listen address, in config order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
     }
 
     /// TLS sessions handed to the kernel so far.
@@ -342,7 +373,37 @@ async fn run_shard(
     listeners: ShardListeners,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let plain = TcpListener::from_std(listeners.plain)?;
+    // Every plain listener accepts into one shared channel: a fixed
+    // select! cannot fan out over a dynamic number of them, but a channel
+    // can (one accept task per listener). tls and socks stay in the
+    // select! (at most one each).
+    let plain: Vec<TcpListener> = listeners
+        .plain
+        .into_iter()
+        .map(TcpListener::from_std)
+        .collect::<std::io::Result<_>>()?;
+    let (plain_tx, mut plain_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(TcpStream, SocketAddr)>();
+    for l in plain.into_iter() {
+        let tx = plain_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                match l.accept().await {
+                    Ok((s, p)) => {
+                        if tx.send((s, p)).is_err() {
+                            break; // receiver gone: shard shutting down
+                        }
+                    }
+                    Err(e) => {
+                        // EMFILE/ENOBUFS persist: back off, do not spin a core.
+                        tracing::warn!(error = %e, "plain accept failed");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        });
+    }
+    drop(plain_tx); // spawned tasks own the channel; the shard loop owns the receiver
     let tls_listener = listeners.tls.map(TcpListener::from_std).transpose()?;
     let socks_listener = listeners.socks.map(TcpListener::from_std).transpose()?;
     if let Some(admin) = listeners.admin {
@@ -390,6 +451,7 @@ async fn run_shard(
             auth: live.auth.clone(),
             dns: live.dns.clone(),
             dest: live.dest.clone(),
+            egress: live.egress.clone(),
             limiter: live.limiter.clone(),
             log: shared.log.clone(),
             active: shared.active.clone(),
@@ -400,7 +462,11 @@ async fn run_shard(
 
     loop {
         let (accepted, kind) = tokio::select! {
-            a = plain.accept() => (a, Kind::Plain),
+            r = plain_rx.recv() => match r {
+                Some(p) => (Ok(p), Kind::Plain),
+                // Every plain acceptor exited (shutting down).
+                None => break,
+            },
             a = accept_on(&tls_listener) => (a, Kind::Tls),
             a = accept_on(&socks_listener) => (a, Kind::Socks),
             _ = shutdown.changed() => break,
@@ -524,7 +590,7 @@ async fn run_shard(
     // Graceful drain: let in-flight connections finish (capped to 5 s —
     // beyond that a deploy is more important than a stuck client). The
     // counter is global: every shard waits for the whole process.
-    drop((plain, tls_listener, socks_listener));
+    drop((plain_rx, tls_listener, socks_listener));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while shared.active.load(Relaxed) > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;

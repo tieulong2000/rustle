@@ -106,6 +106,24 @@ pub(super) fn bind_group(
     Ok((addr, v))
 }
 
+/// Binds every address in `addrs`, one shard-fanout group per address
+/// (each address's `:0` is resolved by its own first listener). Returns
+/// the resolved addresses and, per address, the shard listeners.
+pub(super) fn bind_addrs(
+    addrs: &[SocketAddr],
+    n: usize,
+    what: &str,
+) -> anyhow::Result<(Vec<SocketAddr>, Vec<Vec<std::net::TcpListener>>)> {
+    let mut resolved = Vec::with_capacity(addrs.len());
+    let mut groups = Vec::with_capacity(addrs.len());
+    for &a in addrs {
+        let (addr, group) = bind_group(&a.to_string(), n, what)?;
+        resolved.push(addr);
+        groups.push(group);
+    }
+    Ok((resolved, groups))
+}
+
 /// Binds the control socket: refuses a live one (another instance), replaces
 /// a stale one, restricts it to the owner.
 pub(super) fn bind_control(

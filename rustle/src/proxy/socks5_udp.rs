@@ -15,6 +15,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::io::AsRawFd;
 
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UdpSocket};
@@ -37,7 +38,7 @@ pub(super) async fn associate(
 ) -> std::io::Result<()> {
     let local_ip = ctl.local_addr()?.ip();
     let client_side = UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?;
-    let (remote_side, dual) = remote_socket()?;
+    let (remote_side, dual) = remote_socket(&svc.egress)?;
     reply(&mut ctl, REP_OK, Some(client_side.local_addr()?)).await?;
 
     let peer = canonical(peer);
@@ -115,19 +116,31 @@ pub(super) async fn associate(
     }
 }
 
-/// Internet-facing socket: dual-stack `[::]:0` (IPv4 as mapped addresses),
-/// or plain IPv4 when IPv6 is unavailable. Returns (socket, dual-stack).
-fn remote_socket() -> std::io::Result<(UdpSocket, bool)> {
+/// Internet-facing socket: bound to the egress source when one is set,
+/// else dual-stack `[::]:0` (IPv4 as mapped addresses), or plain IPv4
+/// when IPv6 is unavailable. Returns (socket, dual-stack).
+fn remote_socket(egress: &crate::egress::Egress) -> std::io::Result<(UdpSocket, bool)> {
     use socket2::{Domain, Protocol, Socket, Type};
+    // With a v4 egress source the socket is v4-only (the binding decides
+    // the family); otherwise dual-stack, falling back to v4.
+    let bind = match egress.addr {
+        Some(IpAddr::V4(v4)) => (Domain::IPV4, IpAddr::V4(v4), false),
+        Some(IpAddr::V6(v6)) => (Domain::IPV6, IpAddr::V6(v6), true),
+        None => (Domain::IPV6, IpAddr::V6(Ipv6Addr::UNSPECIFIED), true),
+    };
     let dual = (|| {
-        let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        s.set_only_v6(false)?;
-        s.bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).into())?;
+        let s = Socket::new(bind.0, Type::DGRAM, Some(Protocol::UDP))?;
+        if bind.0 == Domain::IPV6 {
+            s.set_only_v6(false)?;
+        }
+        s.bind(&SocketAddr::new(bind.1, 0).into())?;
+        // The interface binding also fixes this socket's routing.
+        egress.bind_fd_to_interface(s.as_raw_fd())?;
         s.set_nonblocking(true)?;
         UdpSocket::from_std(s.into())
     })();
     match dual {
-        Ok(s) => Ok((s, true)),
+        Ok(s) => Ok((s, bind.2)),
         Err(_) => {
             let s =
                 std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;

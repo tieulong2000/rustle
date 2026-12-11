@@ -110,7 +110,16 @@ pub(super) async fn http<C: ClientStream>(
         attempt += 1;
         let (mut up, from_pool) = match pool.take(key) {
             Some(s) => (s, true),
-            None => match connect_upstream(host_str, port, connect, &svc.dns, key, &svc.dest).await
+            None => match connect_upstream(
+                host_str,
+                port,
+                connect,
+                &svc.dns,
+                key,
+                &svc.dest,
+                &svc.egress,
+            )
+            .await
             {
                 Ok(s) => (s, false),
                 Err(UpstreamError::Forbidden(reason)) => {
@@ -578,6 +587,7 @@ pub(super) async fn connect_upstream(
     dns: &DnsCache,
     key: &str,
     dest: &DestPolicy,
+    egress: &crate::egress::Egress,
 ) -> Result<TcpStream, UpstreamError> {
     if !dest.port_allowed(port) {
         return Err(UpstreamError::Forbidden("port"));
@@ -588,7 +598,7 @@ pub(super) async fn connect_upstream(
         if let Some(reason) = dest.addr_verdict(addr) {
             return Err(UpstreamError::Forbidden(reason));
         }
-        match timeout(connect, TcpStream::connect(addr)).await {
+        match timeout(connect, egress.connect(addr)).await {
             Ok(Ok(s)) => {
                 widen_buffers(&s);
                 Ok(s)
@@ -627,7 +637,7 @@ pub(super) async fn connect_upstream(
                 .unwrap_or("private");
             return Err(UpstreamError::Forbidden(reason));
         }
-        match timeout(connect, connect_first(&addrs, dest)).await {
+        match timeout(connect, connect_first(&addrs, dest, egress)).await {
             Ok(Ok(s)) => {
                 widen_buffers(&s);
                 Ok(s)
@@ -669,10 +679,11 @@ pub(super) fn push_u16(s: &mut String, v: u16) {
 async fn connect_first(
     addrs: &[std::net::SocketAddr],
     dest: &DestPolicy,
+    egress: &crate::egress::Egress,
 ) -> std::io::Result<TcpStream> {
     let mut last = None;
     for &addr in addrs.iter().filter(|&&a| dest.addr_allowed(a)) {
-        match TcpStream::connect(addr).await {
+        match egress.connect(addr).await {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }

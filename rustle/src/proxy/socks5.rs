@@ -69,6 +69,7 @@ pub async fn handle_socks5(mut client: TcpStream, peer: IpAddr, svc: Arc<Service
         &svc.dns,
         &key,
         &svc.dest,
+        &svc.egress,
     )
     .await
     {
