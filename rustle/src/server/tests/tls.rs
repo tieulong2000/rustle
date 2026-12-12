@@ -1,7 +1,7 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[tokio::test]
 async fn https_proxy_serves_keepalive_http_and_chunked() {
     let (cfg, der) = tls_config();

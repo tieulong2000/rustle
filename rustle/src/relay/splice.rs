@@ -237,7 +237,11 @@ async fn tunnel_dir(src: &TcpStream, dst: &TcpStream, mut timer: IdleTimer, dst_
 
 fn half_close(s: &TcpStream, ktls: bool) {
     if ktls {
-        let _ = crate::ktls_offload::send_close_notify(s.as_raw_fd());
+        // The `ktls` crate does not build on musl; no close_notify there.
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        {
+            let _ = crate::ktls_offload::send_close_notify(s.as_raw_fd());
+        }
     }
     // SAFETY: shutdown(SHUT_WR) on a socket we hold.
     unsafe {

@@ -537,12 +537,12 @@ async fn run_shard(
                 let Some(acceptor) = live.tls.clone() else {
                     continue;
                 };
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "musl")))]
                 let shared = shared.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
                     let hs = svc.cfg.tls.handshake_timeout;
-                    #[cfg(target_os = "linux")]
+                    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
                     if shared.ktls {
                         // Handshake in rustls, then the kernel takes over.
                         let accept = async {
@@ -633,13 +633,15 @@ async fn trim_after_bursts(shared: Arc<Shared>) {
     }
 }
 
-/// kTLS exists on Linux only.
+/// kTLS exists on Linux only — and the `ktls` crate does not build on
+/// musl (private `__pad` fields in musl's `libc` structs), so musl builds
+/// fall back to userspace rustls TLS like every other platform.
 fn ktls_available() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     {
         crate::ktls_offload::available()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), target_env = "musl"))]
     {
         false
     }

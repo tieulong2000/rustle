@@ -6,7 +6,7 @@ mod config;
 mod dns;
 mod egress;
 mod http;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 mod ktls_offload;
 mod policy;
 mod proxy;
