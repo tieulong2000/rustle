@@ -1,5 +1,12 @@
 [server]
 listen = "0.0.0.0:8080"
+# Per-listener egress source IP, position-aligned with `listen`:
+# listen_egress[i] pins every upstream socket opened for the i-th listen
+# address to that source IP. An entry may be empty (the global [egress]
+# binding is used for that listener); a list shorter than `listen` leaves
+# the remaining listeners on the global default. This is how one process
+# serves N ports with N distinct egress addresses (squid per-port style).
+#listen_egress = ["2401:db8::1", "2401:db8::2"]
 # Shards: each is one thread with its own runtime, SO_REUSEPORT listener
 # and upstream pool (the kernel spreads connections). 0 = one per CPU.
 # Pool limits below apply per shard.

@@ -149,6 +149,14 @@ pub struct ServerConfig {
     /// addresses separated by commas (whitespace tolerated). A `:0` port
     /// is resolved per address.
     pub listen: String,
+    /// Per-listener outbound source IP, position-aligned with `listen`.
+    /// `listen_egress[i]` pins every upstream socket opened for the i-th
+    /// listen address to that source IP (a literal IP, no port). An empty
+    /// entry falls back to the global `[egress]` binding for that listener;
+    /// a shorter list leaves the rest on the global default. This is what
+    /// lets one process expose N ports with N distinct egress addresses,
+    /// the way squid's per-port `tcp_outgoing_address` does.
+    pub listen_egress: Vec<String>,
     /// Shards: one thread + `current_thread` runtime + SO_REUSEPORT
     /// listener + upstream pool each. 0 = one per available CPU.
     pub workers: usize,
@@ -191,6 +199,37 @@ impl ServerConfig {
             .collect()
     }
 
+    /// The per-listener egress source IPs, position-aligned with
+    /// `listen_addrs()`. Each entry is either empty (that listener falls
+    /// back to the global `[egress]` binding; returned as `None`) or a
+    /// literal source IP (`Some`). A list with more entries than `listen`
+    /// is a config error; a shorter or absent list leaves the remaining
+    /// listeners on the global default.
+    pub fn listen_egress_addrs(&self) -> anyhow::Result<Vec<Option<std::net::IpAddr>>> {
+        let raw = self.listen_egress.iter().map(|s| s.trim()).collect::<Vec<_>>();
+        let n_listen = self.listen_addrs()?.len();
+        if raw.len() > n_listen {
+            anyhow::bail!(
+                "server.listen_egress has {} entries but server.listen has {} addresses: they must be position-aligned",
+                raw.len(),
+                n_listen
+            );
+        }
+        raw.iter()
+            .map(|s| {
+                if s.is_empty() {
+                    Ok(None)
+                } else {
+                    s.parse::<std::net::IpAddr>()
+                        .map(Some)
+                        .map_err(|e| {
+                            anyhow::anyhow!("invalid listen_egress entry {s:?}: expected a literal IP (no port, no host name): {e}")
+                        })
+                }
+            })
+            .collect()
+    }
+
     /// Where the control socket lives (None = disabled).
     pub fn control_socket_path(&self) -> Option<std::path::PathBuf> {
         use std::path::PathBuf;
@@ -212,6 +251,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: "0.0.0.0:8080".to_string(),
+            listen_egress: Vec::new(),
             workers: 1,
             pin_cores: false,
             admin_listen: "127.0.0.1:8181".to_string(),
@@ -346,5 +386,32 @@ mod tests {
         ] {
             Config::load(&root.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
         }
+    }
+    #[test]
+    fn listen_egress_alignment() {
+        fn cfg(listen: &str, egress: Vec<&str>) -> ServerConfig {
+            ServerConfig {
+                listen: listen.to_string(),
+                listen_egress: egress.into_iter().map(String::from).collect(),
+                ..ServerConfig::default()
+            }
+        }
+        // Absent list: every listener on the global default.
+        let c = cfg("10.0.0.1:1,10.0.0.1:2", vec![]);
+        assert_eq!(c.listen_egress_addrs().unwrap().len(), 0);
+        // Empty entry: that listener falls back, the others bind.
+        let c = cfg("10.0.0.1:1,10.0.0.1:2,10.0.0.1:3", vec!["::11", "", "::13"]);
+        let v = c.listen_egress_addrs().unwrap();
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[1], None);
+        // Shorter than listen: the rest on the default.
+        let c = cfg("10.0.0.1:1,10.0.0.1:2,10.0.0.1:3", vec!["::11"]);
+        assert_eq!(c.listen_egress_addrs().unwrap().len(), 1);
+        // Longer than listen: a config error.
+        let c = cfg("10.0.0.1:1", vec!["::11", "::12"]);
+        assert!(c.listen_egress_addrs().is_err());
+        // Non-IP entry: a config error.
+        let c = cfg("10.0.0.1:1", vec!["localhost"]);
+        assert!(c.listen_egress_addrs().is_err());
     }
 }

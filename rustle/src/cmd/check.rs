@@ -23,6 +23,10 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     let egress =
         crate::egress::Egress::from_config(&cfg.egress.bind_addr, &cfg.egress.bind_interface)
             .context("[egress]")?;
+    // Per-listener egress entries must be literal IPs and align with the
+    // listen list: fail here, not at the first connection.
+    cfg.server.listen_addrs().context("[server] listen")?;
+    let per_listener = cfg.server.listen_egress_addrs().context("[server] listen_egress")?;
     if !cfg.tls.listen.is_empty() {
         crate::tls::acceptor(&cfg.tls, false).context("[tls] certificate / key")?;
     }
@@ -37,6 +41,9 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
             v.push(format!("iface:{i}"));
         }
         println!("  egress   {}", v.join(" "));
+    }
+    if !per_listener.is_empty() {
+        println!("  per-port egress   {} (aligned with listen)", per_listener.len());
     }
     if !cfg.tls.listen.is_empty() {
         println!("  tls      {}", cfg.tls.listen);

@@ -360,7 +360,7 @@ struct PerShard(AtomicU64);
 /// Which listener a connection came from.
 #[derive(Clone, Copy)]
 enum Kind {
-    Plain,
+    PlainListener(usize),
     Tls,
     Socks,
 }
@@ -383,14 +383,14 @@ async fn run_shard(
         .map(TcpListener::from_std)
         .collect::<std::io::Result<_>>()?;
     let (plain_tx, mut plain_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(TcpStream, SocketAddr)>();
-    for l in plain.into_iter() {
+        tokio::sync::mpsc::unbounded_channel::<(TcpStream, SocketAddr, usize)>();
+    for (idx, l) in plain.into_iter().enumerate() {
         let tx = plain_tx.clone();
         tokio::spawn(async move {
             loop {
                 match l.accept().await {
                     Ok((s, p)) => {
-                        if tx.send((s, p)).is_err() {
+                        if tx.send((s, p, idx)).is_err() {
                             break; // receiver gone: shard shutting down
                         }
                     }
@@ -445,25 +445,32 @@ async fn run_shard(
     } else {
         0
     }));
-    let services = |live: &Live| {
+    let services = |live: &Live, egress: Arc<crate::egress::Egress>| {
         Arc::new(proxy::Services {
             cfg: live.cfg.clone(),
             auth: live.auth.clone(),
             dns: live.dns.clone(),
             dest: live.dest.clone(),
-            egress: live.egress.clone(),
+            egress,
             limiter: live.limiter.clone(),
             log: shared.log.clone(),
             active: shared.active.clone(),
             pool: pool.clone(),
         })
     };
-    let mut svc = services(&live);
+    let mut svc = services(&live, live.egress.clone());
+    // One Services per plain listener: each carries the egress bound to its
+    // listen address (per-listener egress, the rest of the state is shared).
+    let mut plain_services: Vec<Arc<proxy::Services>> = live
+        .plain_egress
+        .iter()
+        .map(|e| services(&live, e.clone()))
+        .collect();
 
     loop {
         let (accepted, kind) = tokio::select! {
             r = plain_rx.recv() => match r {
-                Some(p) => (Ok(p), Kind::Plain),
+                Some((s, p, idx)) => (Ok((s, p)), Kind::PlainListener(idx)),
                 // Every plain acceptor exited (shutting down).
                 None => break,
             },
@@ -476,7 +483,12 @@ async fn run_shard(
         if live_rx.has_changed().unwrap_or(false) {
             live = live_rx.borrow_and_update().clone();
             max_connections = live.cfg.limits.max_connections;
-            svc = services(&live);
+            svc = services(&live, live.egress.clone());
+            plain_services = live
+                .plain_egress
+                .iter()
+                .map(|e| services(&live, e.clone()))
+                .collect();
         }
         let (sock, peer) = match accepted {
             Ok(pair) => pair,
@@ -518,10 +530,13 @@ async fn run_shard(
 
         // TCP_NODELAY and the 1 MB buffers are inherited from the listener
         // (set once in `bind`): no per-connection setsockopt.
+        let svc = match kind {
+            Kind::PlainListener(idx) => plain_services[idx].clone(),
+            _ => svc.clone(),
+        };
         let slot = ConnSlot(svc.clone());
-        let svc = svc.clone();
         match kind {
-            Kind::Plain => {
+            Kind::PlainListener(_) => {
                 tokio::spawn(async move {
                     let _slot = slot;
                     proxy::handle_conn(sock, ip, svc).await;

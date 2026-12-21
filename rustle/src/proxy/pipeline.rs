@@ -70,6 +70,18 @@ pub(super) async fn http<C: ClientStream>(
     origin_key.push(':');
     push_u16(origin_key, port);
     let key: &str = origin_key;
+    // Pool key: origin plus the egress source, so per-listener egress
+    // bindings never reuse a socket bound to a different source address
+    // (a pooled upstream socket carries its source bind forever). When no
+    // egress is bound the key stays the plain origin.
+    let pool_key;
+    let pool_key_ref: &str = match svc.egress.addr {
+        Some(ip) => {
+            pool_key = format!("{key}@{ip}");
+            &pool_key
+        }
+        None => key,
+    };
     // Access log: start time only when every request is logged; the
     // target string is built only when a line is actually written.
     let t0 = svc.log.all().then(std::time::Instant::now);
@@ -108,7 +120,7 @@ pub(super) async fn http<C: ClientStream>(
     let mut sent: u64;
     let (mut up, _from_pool, mut rhead) = loop {
         attempt += 1;
-        let (mut up, from_pool) = match pool.take(key) {
+        let (mut up, from_pool) = match pool.take(pool_key_ref) {
             Some(s) => (s, true),
             None => match connect_upstream(
                 host_str,
@@ -374,7 +386,7 @@ pub(super) async fn http<C: ClientStream>(
         );
     }
     if rhead.keep_alive && !over_read {
-        pool.put(key, up);
+        pool.put(pool_key_ref, up);
     }
     // A body delimited by the upstream's EOF is delimited the same way for
     // the client: only the close tells it the response is over.

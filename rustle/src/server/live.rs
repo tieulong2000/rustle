@@ -18,6 +18,10 @@ pub(super) struct Live {
     pub(super) auth: Arc<Authenticator>,
     pub(super) dns: Arc<DnsCache>,
     pub(super) egress: Arc<crate::egress::Egress>,
+    /// One egress binding per plain listen address, position-aligned with
+    /// `cfg.server.listen_addrs()`. An empty `listen_egress` entry falls
+    /// back to the global `[egress]` binding.
+    pub(super) plain_egress: Vec<Arc<crate::egress::Egress>>,
     pub(super) dest: Arc<DestPolicy>,
     pub(super) clients: Arc<ClientPolicy>,
     pub(super) limiter: Arc<AuthLimiter>,
@@ -66,12 +70,26 @@ impl Live {
                 &cfg.egress.bind_interface,
             )?),
         };
+        // Per-listener egress: one binding per plain listen address.
+        // The per-listener list and the listen list are both restart-only,
+        // so they only change on restart, never on reload.
+        let listen_addrs = cfg.server.listen_addrs()?;
+        let per_listener = cfg.server.listen_egress_addrs()?;
+        let plain_egress: Vec<Arc<crate::egress::Egress>> = listen_addrs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| match per_listener.get(i).copied().flatten() {
+                Some(ip) => Arc::new(crate::egress::Egress { addr: Some(ip), iface: None }),
+                None => egress.clone(),
+            })
+            .collect();
         Ok(Live {
             auth: Arc::new(Authenticator::new(&cfg.auth.api_keys)),
             dest: Arc::new(DestPolicy::from_config(&cfg)?),
             clients: Arc::new(ClientPolicy::from_config(&cfg)?),
             dns,
-            egress,
+            egress: egress.clone(),
+            plain_egress,
             limiter,
             tls,
             cfg,
@@ -92,7 +110,7 @@ fn restart_required(old: &Config, new: &Config) -> Vec<&'static str> {
     }
     keys!(
         server.listen,
-        server.workers,
+        server.listen_egress,
         server.pin_cores,
         server.admin_listen,
         server.socket_buffer_bytes,
